@@ -1,15 +1,17 @@
-name: Build ImmortalWrt for TP-Link WMA301-V2
+name: Build OpenWrt 25.12.3 for WMA301-V2 (WR30U base)
 
 on:
   push:
-    branches: [ master ]
+    branches: [ mainline-25.12.3 ]
     paths-ignore:
       - '*.md'
       - 'LICENSE'
   workflow_dispatch:
 
 env:
+  OPENWRT_TAG: v25.12.3
   CONFIG_FILE: .config
+  DIY_SCRIPT: diy-part2.sh
   UPLOAD_ARTIFACT: true
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
@@ -40,47 +42,57 @@ jobs:
           python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
           unzip upx-ucl vim wget xmlto xxd zlib1g-dev
 
-    - name: Clone source code
+    - name: Clone OpenWrt source
       run: |
-        git clone --depth 1 https://github.com/zeromake/immortalwrt-mt798x-6.6.git immortalwrt
-        cd immortalwrt
-        git_log=$(git log --oneline -1)
-        echo "Source commit: $git_log"
+        git clone --depth 1 --branch $OPENWRT_TAG https://github.com/openwrt/openwrt.git openwrt
+        cd openwrt
+        echo "OpenWrt version: $(git describe --tags)"
 
     - name: Load custom config
       run: |
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE immortalwrt/.config
+        [ -e $CONFIG_FILE ] && cp $CONFIG_FILE openwrt/.config
+
+    - name: Run DIY script (invert network ports)
+      run: |
+        if [ -e $DIY_SCRIPT ]; then
+          chmod +x $DIY_SCRIPT
+          cd openwrt
+          bash "../$DIY_SCRIPT"
+        fi
 
     - name: Update feeds
       run: |
-        cd immortalwrt
-        sed -i 's/https:\/\/git.openwrt.org/https:\/\/github.com\/openwrt/g' feeds.conf.default
-        sed -i 's/https:\/\/git.openwrt.org\/project/https:\/\/github.com\/openwrt/g' feeds.conf.default
+        cd openwrt
         ./scripts/feeds update -a
         ./scripts/feeds install -a
 
     - name: Generate config
       run: |
-        cd immortalwrt
+        cd openwrt
         make defconfig
 
     - name: Show build config
       run: |
-        cd immortalwrt
-        grep -E "^CONFIG_TARGET" .config || true
-        echo "---"
-        grep "WMA301" .config || true
+        cd openwrt
+        echo "=== Target ==="
+        grep -E "^CONFIG_TARGET" .config | head -10
+        echo ""
+        echo "=== Device ==="
+        grep "wr30u" .config || true
+        echo ""
+        echo "=== Key packages ==="
+        grep -E "luci|kmod-mt79" .config | head -10
 
     - name: Download packages
       run: |
-        cd immortalwrt
+        cd openwrt
         make download -j$(nproc)
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -delete
 
     - name: Compile firmware
       run: |
-        cd immortalwrt
+        cd openwrt
         echo "Compiling with $(nproc) threads..."
         make -j$(nproc) || make -j1 V=s
         echo "Build completed!"
@@ -89,10 +101,9 @@ jobs:
     - name: Organize output files
       id: organize
       run: |
-        cd immortalwrt
+        cd openwrt
         FIRMWARE_DIR="${GITHUB_WORKSPACE}/firmware"
         mkdir -p "$FIRMWARE_DIR"
-        # Copy all firmware images
         find bin/targets/ -name "*.bin" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         find bin/targets/ -name "*.itb" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         find bin/targets/ -name "*.img.gz" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
@@ -100,7 +111,6 @@ jobs:
         find bin/targets/ -name "config.buildinfo" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         find bin/targets/ -name "feeds.buildinfo" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         find bin/targets/ -name "version.buildinfo" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
-        # Also copy preloader and uboot if exists (for ubootmod variant)
         find bin/targets/ -name "preloader.bin" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         find bin/targets/ -name "bl31-uboot.fip" -exec cp {} "$FIRMWARE_DIR/" \; 2>/dev/null || true
         echo "=== Firmware files ==="
@@ -111,20 +121,18 @@ jobs:
       uses: actions/upload-artifact@v4
       if: env.UPLOAD_ARTIFACT == 'true'
       with:
-        name: WMA301-V2-firmware-${{ github.run_number }}
+        name: WMA301-V2-mainline-${{ github.run_number }}
         path: firmware/
         retention-days: 30
 
     - name: Generate release info
       id: release_info
       run: |
-        SOURCE_COMMIT=$(cd immortalwrt && git rev-parse --short HEAD)
         BUILD_DATE=$(date +"%Y%m%d")
-        TAG_NAME="v${BUILD_DATE}-${SOURCE_COMMIT}"
-        RELEASE_TITLE="WMA301-V2 ${BUILD_DATE} (${SOURCE_COMMIT})"
+        TAG_NAME="mainline-v${BUILD_DATE}"
+        RELEASE_TITLE="WMA301-V2 Mainline ${BUILD_DATE} (OpenWrt $OPENWRT_TAG)"
         echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
         echo "release_title=$RELEASE_TITLE" >> $GITHUB_OUTPUT
-        echo "source_commit=$SOURCE_COMMIT" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to Release
       uses: softprops/action-gh-release@v2
@@ -133,11 +141,11 @@ jobs:
         tag_name: ${{ steps.release_info.outputs.tag_name }}
         name: ${{ steps.release_info.outputs.release_title }}
         body: |
-          ## TP-Link WMA301-V2 ImmortalWrt 固件
+          ## TP-Link WMA301-V2 Mainline OpenWrt 固件
 
           - **构建日期**: ${{ steps.release_info.outputs.release_title }}
-          - **源码**: [immortalwrt-mt798x-6.6](https://github.com/zeromake/immortalwrt-mt798x-6.6.git)
-          - **源码 Commit**: `${{ steps.release_info.outputs.source_commit }}`
+          - **源码**: [OpenWrt ${{ env.OPENWRT_TAG }}](https://github.com/openwrt/openwrt/releases/tag/${{ env.OPENWRT_TAG }})
+          - **基础设备**: Xiaomi WR30U (stock layout)，网口已反转适配 WMA301
           - **设备**: TP-Link WMA301-V2 (MT7981, filogic)
           - **Workflow Run**: [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
         files: firmware/*
